@@ -7,6 +7,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
 source "$SCRIPT_DIR/config.sh" || exit 1
 source "$SCRIPT_DIR/scripts/db_ops.sh" || exit 1
 source "$SCRIPT_DIR/scripts/menu.sh" || exit 1
+source "$SCRIPT_DIR/scripts/ddl_ops.sh" || exit 1
+source "$SCRIPT_DIR/scripts/dml_ops.sh" || exit 1
 
 
 CURRENT_DB_NAME=""
