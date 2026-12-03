@@ -6,14 +6,14 @@
 # Helper functions
 
 # Get data_file and meta file paths
-data_path() { echo "$DB_ROOT/$CURRENT_DB_NAME/$1/$1"; }
-meta_path() { echo "$DB_ROOT/$CURRENT_DB_NAME/$1/.$1.meta"; }
+data_path() { echo "$DB_ROOT/$CURRENT_DB_NAME/$1/rows.data"; }
+meta_path() { echo "$DB_ROOT/$CURRENT_DB_NAME/$1/schema.meta"; }
 
 # Check existence of table and meta_file
 table_exists() {
     [[ "$1" =~ $IDENTIFIER_REGEX ]] &&
-    [[ -f "$(data_path "$1")" ]] &&
-    [[ -f "$(meta_path "$1")" ]]
+    [[ -f "$(data_path "$1")" && -r "$(data_path "$1")" ]] &&
+    [[ -f "$(meta_path "$1")" && -r "$(meta_path "$1")" ]]
 }
 
 # Get column number
@@ -40,9 +40,14 @@ select_from_table() {
     # Indexed arrays
     local names=() numbers=()
 
-    # Check database connection
+    # Double Check database connection
     if [[ -z "$CURRENT_DB_NAME" ]]; then
         echo "Database is not connected."
+        return 1
+    fi
+   
+    if [[ ! -d "$DB_ROOT/$CURRENT_DB_NAME" ]]; then
+        echo "Error: Connected database not found."
         return 1
     fi
 
@@ -85,10 +90,10 @@ select_from_table() {
                     return 1
                 fi
 
-                if [[ "$alias1" == "$alias2" ]]; then
-                    echo "Aliases must be different."
-                    return 1
-                fi
+		        if [[ "$alias1" == "$alias2" ]]; then
+		            echo "Aliases must be different."
+		            return 1
+		        fi
             else
                 alias1="$table1"
                 alias2="$table2"
@@ -118,7 +123,7 @@ select_from_table() {
     esac
 # ---------- STEP 3: which columns? ----------
 read -r -p "Columns (* for all, or comma separated): " cols
-cols="${cols// /}"
+cols="${cols// /}" 
 if [[ -z "$cols" || "$cols" == "*" ]]; then
     mapfile -t names < <(echo "$meta" | cut -d"$META_DELIM" -f1)
     for ((i = 1; i <= ${#names[@]}; i++)); do
@@ -127,7 +132,7 @@ if [[ -z "$cols" || "$cols" == "*" ]]; then
 else
     IFS=',' read -ra names <<< "$cols"
     for c in "${names[@]}"; do
-        num=$(column_number "$meta" "$c") || { echo "Column '$c' not found."; return 1; }
+        num=$(column_number "$meta" "$c") || { echo "Column '$c'not found."; return 1; }
         numbers+=("$num")
     done
 fi
@@ -139,6 +144,7 @@ case "$ans" in
         where_num=$(column_number "$meta" "$where_col") || { echo "Column '$where_col' not found."; return 1; }
         where_type=$(column_type "$meta" "$where_col")
 
+        # use while loop or select case 
         read -r -p "  Operator (=, !=, >, <, >=, <=): " op
         case "$op" in
             "=" | "!=" | ">" | "<" | ">=" | "<=") ;;
@@ -154,6 +160,9 @@ case "$ans" in
             fi
             is_num=1
         else
+        	if [[ ${#value} -ge 2 && ( "$value" == \'*\' || "$value" == \"*\" ) ]]; then
+                value="${value:1:${#value}-2}"
+            fi
             is_num=0
         fi
         ;;
@@ -191,8 +200,9 @@ result=$(
             awk -F"$DATA_DELIM" -v n="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
                 NF == 0 { next }
                 {
-                    lhs = is_num ? ($n + 0) : ("" $n)
-                    rhs = is_num ? (v + 0)  : ("" v)
+                    if (is_num && $n == "") next
+		    lhs = is_num ? ($n + 0) : ("" $n)
+		    rhs = is_num ? (v + 0)  : ("" v)
                     if ((op == "="  && lhs == rhs) ||
                         (op == "!=" && lhs != rhs) ||
                         (op == ">"  && lhs >  rhs) ||
@@ -219,4 +229,20 @@ result=$(
         '
     }
 )
+
+# ---------- STEP 6: show the result ----------
+    header=$(IFS="$DATA_DELIM"; echo "${names[*]}")
+
+    echo ""
+    if [[ -z "$result" ]]; then
+        echo "$header" | tr "$DATA_DELIM" '\t'
+        echo "(no rows found)"
+    else
+        if command -v column >/dev/null 2>&1; then
+            printf '%s\n%s\n' "$header" "$result" | column -t -n -s "$DATA_DELIM" -o " | "
+        else
+            printf '%s\n%s\n' "$header" "$result" | tr "$DATA_DELIM" '\t'
+        fi
+        echo "($(printf '%s\n' "$result" | wc -l) rows)"
+    fi
 }
