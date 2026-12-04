@@ -569,3 +569,216 @@ update_table() {
         return 1
     fi
 }
+
+
+delete_from_table() {
+    local db_path="$DB_ROOT/$CURRENT_DB_NAME"
+    local table meta
+    local ans confirm where_col where_num="" where_type is_num=0 op="" value=""
+    local matched_count dir other_table child_col_num child_constraints
+    local fk_regex='FK\(([^.]+)\.([^)]+)\)'
+    local ref_table ref_col parent_col_num parent_col_type is_parent_num
+    local conflict_val tmp_file
+    local -a deleted_vals=()
+
+    # Check database connection
+    if [[ -z "$CURRENT_DB_NAME" ]]; then
+        echo "Error: No database connected."
+        return 1
+    fi
+
+    if [[ ! -d "$db_path" ]]; then
+        echo "Error: Connected database not found."
+        return 1
+    fi
+
+    # ---------- STEP 1: Table selection ----------
+    read -r -p "Enter Table Name to delete from (press Enter to go back): " table
+    if [[ -z "$table" ]]; then
+        return 0
+    fi
+
+    if ! table_exists "$table"; then
+        echo "Table '$table' doesn't exist."
+        return 1
+    fi
+
+    if [[ ! -s "$(data_path "$table")" ]]; then
+        echo "Table '$table' is empty. Nothing to delete."
+        return 0
+    fi
+
+    meta=$(cat "$(meta_path "$table")")
+    
+    # ---------- STEP 2: WHERE condition (optional, with safety prompt) ----------
+    read -r -p "Add a WHERE condition? (y/n): " ans
+    case "$ans" in
+        [Yy])
+            read -r -p "  Column: " where_col
+            where_num=$(column_number "$meta" "$where_col") || { echo "Column '$where_col' not found."; return 1; }
+            where_type=$(column_type "$meta" "$where_col")
+
+            read -r -p "  Operator (=, !=, >, <, >=, <=): " op
+            case "$op" in
+                "=" | "!=" | ">" | "<" | ">=" | "<=") ;;
+                *) echo "Invalid operator."; return 1 ;;
+            esac
+
+            read -r -p "  Value: " value
+
+            if [[ "${where_type,,}" == "int" ]]; then
+                if [[ ! "$value" =~ ^-?[0-9]+$ ]]; then
+                    echo "Invalid integer value for column '$where_col'."
+                    return 1
+                fi
+                is_num=1
+            else
+                if [[ ${#value} -ge 2 && ( "$value" == \'*\' || "$value" == \"*\" ) ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
+                is_num=0
+            fi
+            ;;
+        [Nn] | "")
+            read -r -p "No WHERE condition — delete ALL rows in '$table'? (y/n): " confirm
+            if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+                echo "Delete cancelled."
+                return 0
+            fi
+            ;;
+        *)
+            echo "Invalid choice. Please enter 'y' or 'n'."
+            return 1
+            ;;
+    esac
+    
+    # ---------- STEP 3: Pre-delete checks ----------
+    # 3a. Count matching rows
+    matched_count=$(awk -F"$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
+        function matches_where(    lhs, rhs) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        matches_where() { count++ }
+        END { print count + 0 }
+    ' "$(data_path "$table")")
+
+    if [[ "$matched_count" -eq 0 ]]; then
+        echo "No matching rows found. 0 rows deleted."
+        return 0
+    fi
+
+    # 3b. Check incoming Foreign Keys from child tables (RESTRICT)
+    for dir in "$db_path"/*/; do
+        [[ -d "$dir" && -f "${dir}schema.meta" && -s "${dir}rows.data" ]] || continue
+        other_table="$(basename "$dir")"
+        [[ "$other_table" == "$table" ]] && continue
+
+        child_col_num=0
+        while IFS="$META_DELIM" read -r _ _ child_constraints || [[ -n "$child_constraints" ]]; do
+            child_col_num=$((child_col_num + 1))
+
+            if [[ "$child_constraints" =~ $fk_regex ]]; then
+                ref_table="${BASH_REMATCH[1]}"
+                ref_col="${BASH_REMATCH[2]}"
+                [[ "$ref_table" == "$table" ]] || continue
+
+                parent_col_num=$(column_number "$meta" "$ref_col") || continue
+                parent_col_type=$(column_type "$meta" "$ref_col")
+                if [[ "${parent_col_type,,}" == "int" ]]; then
+                    is_parent_num=1
+                else
+                    is_parent_num=0
+                fi
+
+                # Collect non-empty values of the referenced column from rows about to be deleted
+                deleted_vals=()
+                mapfile -t deleted_vals < <(awk -F"$DATA_DELIM" \
+                    -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" \
+                    -v pn="$parent_col_num" '
+                    function matches_where(    lhs, rhs) {
+                        if (wn == "") return 1
+                        if (is_num && $wn == "") return 0
+                        lhs = is_num ? ($wn + 0) : ("" $wn)
+                        rhs = is_num ? (v + 0)   : ("" v)
+                        return ((op == "="  && lhs == rhs) ||
+                                (op == "!=" && lhs != rhs) ||
+                                (op == ">"  && lhs >  rhs) ||
+                                (op == "<"  && lhs <  rhs) ||
+                                (op == ">=" && lhs >= rhs) ||
+                                (op == "<=" && lhs <= rhs))
+                    }
+                    NF == 0 { next }
+                    matches_where() && $pn != "" { print $pn }
+                ' "$(data_path "$table")")
+
+                [[ ${#deleted_vals[@]} -eq 0 ]] && continue
+
+                # Single-pass lookup: load values to delete into del_keys[], then scan child rows.data
+                if conflict_val=$(awk -F"$DATA_DELIM" -v col="$child_col_num" -v is_pnum="$is_parent_num" '
+                    NR == FNR {
+                        key = is_pnum ? ($0 + 0) : ("" $0)
+                        del_keys[key] = 1
+                        next
+                    }
+                    NF == 0 || $col == "" { next }
+                    {
+                        val = is_pnum ? ($col + 0) : ("" $col)
+                        if (val in del_keys) {
+                            print $col
+                            found = 1
+                            exit
+                        }
+                    }
+                    END { exit !found }
+                ' <(printf '%s\n' "${deleted_vals[@]}") "${dir}rows.data"); then
+                    echo "Error: Cannot delete row(s); value '$conflict_val' in '$table.$ref_col' is referenced by Foreign Key in '$other_table'."
+                    return 1
+                fi
+            fi
+        done < "${dir}schema.meta"
+    done
+    
+    
+    # ---------- STEP 4: Apply deletion atomically ----------
+    tmp_file=$(mktemp "$db_path/$table/.rows.tmp.XXXXXX") || {
+        echo "Error: Failed to create temporary file."
+        return 1
+    }
+
+    if awk -F"$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
+        function matches_where(    lhs, rhs) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        !matches_where() { print }
+    ' "$(data_path "$table")" > "$tmp_file"; then
+        mv -- "$tmp_file" "$(data_path "$table")"
+        echo "Deleted $matched_count row(s) from '$table'."
+        return 0
+    else
+        rm -f -- "$tmp_file"
+        echo "Error: Failed to write remaining rows."
+        return 1
+    fi
+}

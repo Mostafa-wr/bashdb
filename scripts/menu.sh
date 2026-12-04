@@ -27,10 +27,10 @@ case "$option" in
     create_table "$table_name"
 ;;
 "List Table") list_tables ;;
-"Drop Table") echo "Drop Table Coming soon";;
-"Insert Into Table") echo "Insert Into Table Coming soon";;
-"Update Table") echo "Update Table Coming soon";;
-"Delete from Table") echo "Delete from Table Coming soon";;
+"Drop Table")  drop_table;;
+"Insert Into Table")  "Insert Into Table Coming soon";;
+"Update Table")  update_table;;
+"Delete from Table") delete_from_table;;
 "Select from Table")  select_from_table ;;
 "Back to main menu")  break ;;
 *) echo "invalid option";;
