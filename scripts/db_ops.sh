@@ -83,7 +83,7 @@ then
 fi
 
 #check existance
-if [[ ! -d "$DB_ROOT/$db_name"  ]]
+if [[ ! -e "$DB_ROOT/$db_name"  ]]
 then
 	echo "Database not found"
 	return 1
