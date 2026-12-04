@@ -17,7 +17,15 @@ select option in \
 "Back to main menu"
 do
 case "$option" in
-"Create Table") echo "Create table Coming soon";;
+"Create Table")
+ if ! read -r -p "Enter table name: " table_name
+    then
+        echo "Input cancelled"
+        continue
+    fi
+
+    create_table "$table_name"
+;;
 "List Table") list_tables ;;
 "Drop Table") echo "Drop Table Coming soon";;
 "Insert Into Table") echo "Insert Into Table Coming soon";;
