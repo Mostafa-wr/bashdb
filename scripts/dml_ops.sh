@@ -30,6 +30,14 @@ column_type() {
     [[ -n "$n" ]] && echo "$n"
 }
 
+# Get column constraints (field 3 of schema.meta)
+column_constraints() {
+    local meta="$1" name="$2" c
+    c=$(echo "$meta" | awk -F"$META_DELIM" -v col="$name" '$1 == col { print $3; exit }')
+    [[ -n "$c" ]] && echo "$c"
+}
+
+
 select_from_table() {
     # Table and Join Identifiers
     local table1 table2 joined col1 col2 pos1 pos2 alias1 alias2 type1 type2
@@ -144,7 +152,7 @@ case "$ans" in
         where_num=$(column_number "$meta" "$where_col") || { echo "Column '$where_col' not found."; return 1; }
         where_type=$(column_type "$meta" "$where_col")
 
-        # use while loop or select case 
+
         read -r -p "  Operator (=, !=, >, <, >=, <=): " op
         case "$op" in
             "=" | "!=" | ">" | "<" | ">=" | "<=") ;;
@@ -248,8 +256,527 @@ result=$(
 }
 
 
+update_table() {
+    local db_path="$DB_ROOT/$CURRENT_DB_NAME"
+    local table meta set_col set_num set_type set_constraints
+    local is_set_num=0 is_unique=0 new_val
+    local fk_regex='FK\(([^.]+)\.([^)]+)\)'
+    local ref_table ref_col ref_meta ref_pos
+    local ans confirm where_col where_num="" where_type is_num=0 op="" value=""
+    local matched_count dir other_table child_col_num child_constraints old_val tmp_file
+    local -a changed_vals=()
+    
+    # Check database connection
+    if [[ -z "$CURRENT_DB_NAME" ]]; then
+        echo "Error: No database connected."
+        return 1
+    fi
+
+    if [[ ! -d "$db_path" ]]; then
+        echo "Error: Connected database not found."
+        return 1
+    fi
+    
+    # ---------- STEP 1: Table selection ----------
+    read -r -p "Enter Table Name to update (press Enter to go back): " table
+    if [[ -z "$table" ]]; then
+        return 0
+    fi
+
+    if ! table_exists "$table"; then
+        echo "Table '$table' doesn't exist."
+        return 1
+    fi
+
+    if [[ ! -s "$(data_path "$table")" ]]; then
+        echo "Table '$table' is empty. Nothing to update."
+        return 0
+    fi
+
+    meta=$(cat "$(meta_path "$table")")
+    
+   # ---------- STEP 2: SET column and new value ----------
+    read -r -p "Column to update: " set_col
+    set_num=$(column_number "$meta" "$set_col") || { echo "Column '$set_col' not found."; return 1; }
+    set_type=$(column_type "$meta" "$set_col")
+    set_constraints=$(column_constraints "$meta" "$set_col")
+
+    read -r -p "New value for '$set_col' (leave empty for NULL): " new_val
+
+    # Reject data delimiter inside value to prevent corrupting rows.data
+    if [[ "$new_val" == *"$DATA_DELIM"* ]]; then
+        echo "Error: Value cannot contain the delimiter '$DATA_DELIM'."
+        return 1
+    fi
+
+    # Check PK / NOT_NULL constraint
+    if [[ -z "$new_val" ]] && [[ ",$set_constraints," == *",PK,"* || ",$set_constraints," == *",NOT_NULL,"* ]]; then
+        echo "Error: Column '$set_col' cannot be NULL (PK/NOT_NULL constraint)."
+        return 1
+    fi
+
+    # Validate data type (when non-empty)
+    if [[ "${set_type,,}" == "int" ]]; then
+        if [[ -n "$new_val" && ! "$new_val" =~ ^-?[0-9]+$ ]]; then
+            echo "Error: Invalid integer value for column '$set_col'."
+            return 1
+        fi
+        is_set_num=1
+    else
+        is_set_num=0
+    fi
+
+    # Track whether PK or UNIQUE rules apply
+    if [[ ",$set_constraints," == *",PK,"* || ",$set_constraints," == *",UNIQUE,"* ]]; then
+        is_unique=1
+    fi
+
+    # Check outgoing Foreign Key (if column has FK and new_val is not NULL)
+    if [[ -n "$new_val" && "$set_constraints" =~ $fk_regex ]]; then
+        ref_table="${BASH_REMATCH[1]}"
+        ref_col="${BASH_REMATCH[2]}"
+
+        if ! table_exists "$ref_table"; then
+            echo "Error: Referenced table '$ref_table' not found."
+            return 1
+        fi
+
+        ref_meta=$(cat "$(meta_path "$ref_table")")
+        ref_pos=$(column_number "$ref_meta" "$ref_col") || {
+            echo "Error: Referenced column '$ref_table.$ref_col' not found."
+            return 1
+        }
+
+        if ! awk -F"$DATA_DELIM" -v col="$ref_pos" -v val="$new_val" -v is_snum="$is_set_num" '
+            NF == 0 || $col == "" { next }
+            {
+                lhs = is_snum ? ($col + 0) : ("" $col)
+                rhs = is_snum ? (val + 0)  : ("" val)
+                if (lhs == rhs) { found = 1; exit }
+            }
+            END { exit !found }
+        ' "$(data_path "$ref_table")"; then
+            echo "Error: Foreign Key violation — '$new_val' does not exist in $ref_table.$ref_col."
+            return 1
+        fi
+    fi
+    
+    # ---------- STEP 3: WHERE condition (optional, with safety prompt) ----------
+    read -r -p "Add a WHERE condition? (y/n): " ans
+    case "$ans" in
+        [Yy])
+            read -r -p "  Column: " where_col
+            where_num=$(column_number "$meta" "$where_col") || { echo "Column '$where_col' not found."; return 1; }
+            where_type=$(column_type "$meta" "$where_col")
+
+            read -r -p "  Operator (=, !=, >, <, >=, <=): " op
+            case "$op" in
+                "=" | "!=" | ">" | "<" | ">=" | "<=") ;;
+                *) echo "Invalid operator."; return 1 ;;
+            esac
+
+            read -r -p "  Value: " value
+
+            if [[ "${where_type,,}" == "int" ]]; then
+                if [[ ! "$value" =~ ^-?[0-9]+$ ]]; then
+                    echo "Invalid integer value for column '$where_col'."
+                    return 1
+                fi
+                is_num=1
+            else
+                if [[ ${#value} -ge 2 && ( "$value" == \'*\' || "$value" == \"*\" ) ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
+                is_num=0
+            fi
+            ;;
+        [Nn] | "")
+            read -r -p "No WHERE condition — update ALL rows in '$table'? (y/n): " confirm
+            if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+                echo "Update cancelled."
+                return 0
+            fi
+            ;;
+        *)
+            echo "Invalid choice. Please enter 'y' or 'n'."
+            return 1
+            ;;
+    esac
+    
+    # ---------- STEP 4: Pre-write integrity checks ----------
+    # 4a. Count matching rows
+    matched_count=$(awk -F"$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
+        function matches_where( lhs, rhs ) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        matches_where() { count++ }
+        END { print count + 0 }
+    ' "$(data_path "$table")")
+
+    if [[ "$matched_count" -eq 0 ]]; then
+        echo "No matching rows found. 0 rows updated."
+        return 0
+    fi
+    
+    # 4b. Check PK / UNIQUE collisions
+    if [[ "$is_unique" -eq 1 && -n "$new_val" ]]; then
+        if [[ "$matched_count" -gt 1 ]]; then
+            echo "Error: Cannot assign '$new_val' to $matched_count rows on PK/UNIQUE column '$set_col'."
+            return 1
+        fi
+
+        if awk -F"$DATA_DELIM" \
+            -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" \
+            -v sn="$set_num" -v nv="$new_val" -v is_snum="$is_set_num" '
+            function matches_where( lhs, rhs) {
+                if (wn == "") return 1
+                if (is_num && $wn == "") return 0
+                lhs = is_num ? ($wn + 0) : ("" $wn)
+                rhs = is_num ? (v + 0)   : ("" v)
+                return ((op == "="  && lhs == rhs) ||
+                        (op == "!=" && lhs != rhs) ||
+                        (op == ">"  && lhs >  rhs) ||
+                        (op == "<"  && lhs <  rhs) ||
+                        (op == ">=" && lhs >= rhs) ||
+                        (op == "<=" && lhs <= rhs))
+            }
+            NF == 0 { next }
+            !matches_where() && $sn != "" {
+                lhs = is_snum ? ($sn + 0) : ("" $sn)
+                rhs = is_snum ? (nv + 0)  : ("" nv)
+                if (lhs == rhs) { conflict = 1; exit }
+            }
+            END { exit !conflict }
+        ' "$(data_path "$table")"; then
+            echo "Error: Duplicate value '$new_val' violates PK/UNIQUE constraint on '$set_col'."
+            return 1
+        fi
+    fi
+    
+   # 4c. Check incoming Foreign Keys from child tables (RESTRICT)
+    if [[ "$is_unique" -eq 1 ]]; then
+        changed_vals=()
+        mapfile -t changed_vals < <(awk -F"$DATA_DELIM" \
+            -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" \
+            -v sn="$set_num" -v nv="$new_val" -v is_snum="$is_set_num" '
+            function matches_where(    lhs, rhs) {
+                if (wn == "") return 1
+                if (is_num && $wn == "") return 0
+                lhs = is_num ? ($wn + 0) : ("" $wn)
+                rhs = is_num ? (v + 0)   : ("" v)
+                return ((op == "="  && lhs == rhs) ||
+                        (op == "!=" && lhs != rhs) ||
+                        (op == ">"  && lhs >  rhs) ||
+                        (op == "<"  && lhs <  rhs) ||
+                        (op == ">=" && lhs >= rhs) ||
+                        (op == "<=" && lhs <= rhs))
+            }
+            NF == 0 { next }
+            matches_where() && $sn != "" {
+                if (nv == "") {
+                    print $sn
+                } else {
+                    lhs = is_snum ? ($sn + 0) : ("" $sn)
+                    rhs = is_snum ? (nv + 0)  : ("" nv)
+                    if (lhs != rhs) print $sn
+                }
+            }
+        ' "$(data_path "$table")")
+
+        if [[ ${#changed_vals[@]} -gt 0 ]]; then
+            for dir in "$db_path"/*/; do
+                [[ -d "$dir" && -f "${dir}schema.meta" && -f "${dir}rows.data" ]] || continue
+                other_table="$(basename "$dir")"
+                [[ "$other_table" == "$table" ]] && continue
+
+                child_col_num=0
+                while IFS="$META_DELIM" read -r _ _ child_constraints || [[ -n "$child_constraints" ]]; do
+                    child_col_num=$((child_col_num + 1))
+                    if [[ ",$child_constraints," == *",FK(${table}.${set_col}),"* ]]; then
+                        for old_val in "${changed_vals[@]}"; do
+                            if awk -F"$DATA_DELIM" -v col="$child_col_num" -v val="$old_val" -v is_snum="$is_set_num" '
+                                NF == 0 || $col == "" { next }
+                                {
+                                    lhs = is_snum ? ($col + 0) : ("" $col)
+                                    rhs = is_snum ? (val + 0)  : ("" val)
+                                    if (lhs == rhs) { found = 1; exit }
+                                }
+                                END { exit !found }
+                            ' "${dir}rows.data"; then
+                                echo "Error: Cannot update '$set_col' value '$old_val'; referenced by Foreign Key in '$other_table'."
+                                return 1
+                            fi
+                        done
+                    fi
+                done < "${dir}schema.meta"
+            done
+        fi
+    fi
+
+    # ---------- STEP 5: Apply update atomically ----------
+    tmp_file=$(mktemp "$db_path/$table/.rows.tmp.XXXXXX") || {
+        echo "Error: Failed to create temporary file."
+        return 1
+    }
+
+    if awk -F"$DATA_DELIM" -v OFS="$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" \
+        -v sn="$set_num" -v nv="$new_val" '
+        function matches_where(    lhs, rhs) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        {
+            if (matches_where()) {
+                $sn = nv
+            }
+            print
+        }
+    ' "$(data_path "$table")" > "$tmp_file"; then
+        mv -- "$tmp_file" "$(data_path "$table")"
+        echo "Updated $matched_count row(s) in '$table'."
+        return 0
+    else
+        rm -f -- "$tmp_file"
+        echo "Error: Failed to write updated rows."
+        return 1
+    fi
+}
 
 
+
+delete_from_table() {
+    local db_path="$DB_ROOT/$CURRENT_DB_NAME"
+    local table meta
+    local ans confirm where_col where_num="" where_type is_num=0 op="" value=""
+    local matched_count dir other_table child_col_num child_constraints
+    local fk_regex='FK\(([^.]+)\.([^)]+)\)'
+    local ref_table ref_col parent_col_num parent_col_type is_parent_num
+    local conflict_val tmp_file
+    local -a deleted_vals=()
+
+    # Check database connection
+    if [[ -z "$CURRENT_DB_NAME" ]]; then
+        echo "Error: No database connected."
+        return 1
+    fi
+
+    if [[ ! -d "$db_path" ]]; then
+        echo "Error: Connected database not found."
+        return 1
+    fi
+
+    # ---------- STEP 1: Table selection ----------
+    read -r -p "Enter Table Name to delete from (press Enter to go back): " table
+    if [[ -z "$table" ]]; then
+        return 0
+    fi
+
+    if ! table_exists "$table"; then
+        echo "Table '$table' doesn't exist."
+        return 1
+    fi
+
+    if [[ ! -s "$(data_path "$table")" ]]; then
+        echo "Table '$table' is empty. Nothing to delete."
+        return 0
+    fi
+
+    meta=$(cat "$(meta_path "$table")")
+    
+    # ---------- STEP 2: WHERE condition (optional, with safety prompt) ----------
+    read -r -p "Add a WHERE condition? (y/n): " ans
+    case "$ans" in
+        [Yy])
+            read -r -p "  Column: " where_col
+            where_num=$(column_number "$meta" "$where_col") || { echo "Column '$where_col' not found."; return 1; }
+            where_type=$(column_type "$meta" "$where_col")
+
+            read -r -p "  Operator (=, !=, >, <, >=, <=): " op
+            case "$op" in
+                "=" | "!=" | ">" | "<" | ">=" | "<=") ;;
+                *) echo "Invalid operator."; return 1 ;;
+            esac
+
+            read -r -p "  Value: " value
+
+            if [[ "${where_type,,}" == "int" ]]; then
+                if [[ ! "$value" =~ ^-?[0-9]+$ ]]; then
+                    echo "Invalid integer value for column '$where_col'."
+                    return 1
+                fi
+                is_num=1
+            else
+                if [[ ${#value} -ge 2 && ( "$value" == \'*\' || "$value" == \"*\" ) ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
+                is_num=0
+            fi
+            ;;
+        [Nn] | "")
+            read -r -p "No WHERE condition — delete ALL rows in '$table'? (y/n): " confirm
+            if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+                echo "Delete cancelled."
+                return 0
+            fi
+            ;;
+        *)
+            echo "Invalid choice. Please enter 'y' or 'n'."
+            return 1
+            ;;
+    esac
+    
+    # ---------- STEP 3: Pre-delete checks ----------
+    # 3a. Count matching rows
+    matched_count=$(awk -F"$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
+        function matches_where(    lhs, rhs) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        matches_where() { count++ }
+        END { print count + 0 }
+    ' "$(data_path "$table")")
+
+    if [[ "$matched_count" -eq 0 ]]; then
+        echo "No matching rows found. 0 rows deleted."
+        return 0
+    fi
+
+    # 3b. Check incoming Foreign Keys from child tables (RESTRICT)
+    for dir in "$db_path"/*/; do
+        [[ -d "$dir" && -f "${dir}schema.meta" && -s "${dir}rows.data" ]] || continue
+        other_table="$(basename "$dir")"
+        [[ "$other_table" == "$table" ]] && continue
+
+        child_col_num=0
+        while IFS="$META_DELIM" read -r _ _ child_constraints || [[ -n "$child_constraints" ]]; do
+            child_col_num=$((child_col_num + 1))
+
+            if [[ "$child_constraints" =~ $fk_regex ]]; then
+                ref_table="${BASH_REMATCH[1]}"
+                ref_col="${BASH_REMATCH[2]}"
+                [[ "$ref_table" == "$table" ]] || continue
+
+                parent_col_num=$(column_number "$meta" "$ref_col") || continue
+                parent_col_type=$(column_type "$meta" "$ref_col")
+                if [[ "${parent_col_type,,}" == "int" ]]; then
+                    is_parent_num=1
+                else
+                    is_parent_num=0
+                fi
+
+                # Collect non-empty values of the referenced column from rows about to be deleted
+                deleted_vals=()
+                mapfile -t deleted_vals < <(awk -F"$DATA_DELIM" \
+                    -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" \
+                    -v pn="$parent_col_num" '
+                    function matches_where(    lhs, rhs) {
+                        if (wn == "") return 1
+                        if (is_num && $wn == "") return 0
+                        lhs = is_num ? ($wn + 0) : ("" $wn)
+                        rhs = is_num ? (v + 0)   : ("" v)
+                        return ((op == "="  && lhs == rhs) ||
+                                (op == "!=" && lhs != rhs) ||
+                                (op == ">"  && lhs >  rhs) ||
+                                (op == "<"  && lhs <  rhs) ||
+                                (op == ">=" && lhs >= rhs) ||
+                                (op == "<=" && lhs <= rhs))
+                    }
+                    NF == 0 { next }
+                    matches_where() && $pn != "" { print $pn }
+                ' "$(data_path "$table")")
+
+                [[ ${#deleted_vals[@]} -eq 0 ]] && continue
+
+                # Single-pass lookup: load values to delete into del_keys[], then scan child rows.data
+                if conflict_val=$(awk -F"$DATA_DELIM" -v col="$child_col_num" -v is_pnum="$is_parent_num" '
+                    NR == FNR {
+                        key = is_pnum ? ($0 + 0) : ("" $0)
+                        del_keys[key] = 1
+                        next
+                    }
+                    NF == 0 || $col == "" { next }
+                    {
+                        val = is_pnum ? ($col + 0) : ("" $col)
+                        if (val in del_keys) {
+                            print $col
+                            found = 1
+                            exit
+                        }
+                    }
+                    END { exit !found }
+                ' <(printf '%s\n' "${deleted_vals[@]}") "${dir}rows.data"); then
+                    echo "Error: Cannot delete row(s); value '$conflict_val' in '$table.$ref_col' is referenced by Foreign Key in '$other_table'."
+                    return 1
+                fi
+            fi
+        done < "${dir}schema.meta"
+    done
+    
+    
+    # ---------- STEP 4: Apply deletion atomically ----------
+    tmp_file=$(mktemp "$db_path/$table/.rows.tmp.XXXXXX") || {
+        echo "Error: Failed to create temporary file."
+        return 1
+    }
+
+    if awk -F"$DATA_DELIM" \
+        -v wn="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
+        function matches_where(    lhs, rhs) {
+            if (wn == "") return 1
+            if (is_num && $wn == "") return 0
+            lhs = is_num ? ($wn + 0) : ("" $wn)
+            rhs = is_num ? (v + 0)   : ("" v)
+            return ((op == "="  && lhs == rhs) ||
+                    (op == "!=" && lhs != rhs) ||
+                    (op == ">"  && lhs >  rhs) ||
+                    (op == "<"  && lhs <  rhs) ||
+                    (op == ">=" && lhs >= rhs) ||
+                    (op == "<=" && lhs <= rhs))
+        }
+        NF == 0 { next }
+        !matches_where() { print }
+    ' "$(data_path "$table")" > "$tmp_file"; then
+        mv -- "$tmp_file" "$(data_path "$table")"
+        echo "Deleted $matched_count row(s) from '$table'."
+        return 0
+    else
+        rm -f -- "$tmp_file"
+        echo "Error: Failed to write remaining rows."
+        return 1
+    fi
+
+}
 
 
 
