@@ -28,7 +28,7 @@ case "$option" in
 ;;
 "List Table") list_tables ;;
 "Drop Table")  drop_table;;
-"Insert Into Table")  "Insert Into Table Coming soon";;
+"Insert Into Table")  read -r -p "Enter table name: " table_name insert_into_table "$table_name";;
 "Update Table")  update_table;;
 "Delete from Table") delete_from_table;;
 "Select from Table")  select_from_table ;;

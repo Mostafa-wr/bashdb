@@ -66,7 +66,7 @@ check_unique() {
     # Check existing records
     while IFS= read -r row || [[ -n "$row" ]]
     do
-        existing_value=$(printf '%s\n' "$row" | cut -d"$DATA_DELIM" -f"$column_position")
+       existing_value=$(printf '%s\n' "$row" | cut -d"$DATA_DELIM" -f"$column_position") || return 1
 
         if [[ "$existing_value" == "$value" ]]
         then
