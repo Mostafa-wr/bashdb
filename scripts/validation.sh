@@ -78,10 +78,6 @@ check_unique() {
     return 0
 }
 
-# Check primary key validity and uniqueness
-check_primary_key() {
-    :
-}
 
 check_fk_exists() {
 
@@ -140,8 +136,3 @@ check_fk_exists() {
 
     return 1
 }
-# Check whether a parent record is referenced by another table
-check_fk_in_use() {
-    :
-}
-

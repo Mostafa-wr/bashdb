@@ -247,7 +247,7 @@ create_table() {
             continue
         fi
 
-        if [[ ! -f "$dir/schema.meta" ]]
+        if [[ ! -f "$dir/schema.meta" || ! -f "$dir/rows.data" ]]
         then
             continue
         fi
@@ -448,6 +448,7 @@ drop_table() {
     local table_path
     local dir other_table ref_constraints
     local -a referencing_tables=()
+    local confirm
 
     if [[ -z "$CURRENT_DB_NAME" ]]; then
         echo "Error: No database connected"
@@ -483,18 +484,39 @@ drop_table() {
         [[ -d "$dir" && -f "${dir}schema.meta" ]] || continue
         other_table="$(basename "$dir")"
         [[ "$other_table" == "$table_name" ]] && continue
+        
+        
+        
+        if [[ ! -r "${dir}schema.meta" ]]
+	then
+    		echo "Error: Cannot read schema of '$other_table'."
+    		return 1
+	fi
+        
 
         while IFS="$META_DELIM" read -r _ _ ref_constraints || [[ -n "$ref_constraints" ]]; do
             if [[ ",$ref_constraints," == *",FK(${table_name}."* ]]; then
                 referencing_tables+=("$other_table")
                 break
             fi
-        done < "${dir}schema.meta"
+        done < "${dir}schema.meta" || return 1
     done
 
     if [[ ${#referencing_tables[@]} -gt 0 ]]; then
         echo "Error: Cannot drop '$table_name'; referenced by Foreign Key in: ${referencing_tables[*]}"
         return 1
+    fi
+
+    if ! read -r -p "Drop table '$table_name' and all its records? (y/n): " confirm
+    then
+    	echo "Input cancelled"
+    	return 1
+    fi
+
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]
+    then
+    	echo "Operation cancelled"
+    	return 0
     fi
 
     if rm -r -- "$table_path"; then
@@ -504,5 +526,6 @@ drop_table() {
         echo "Error: Failed to drop table '$table_name'."
         return 1
     fi
+    
 }
 

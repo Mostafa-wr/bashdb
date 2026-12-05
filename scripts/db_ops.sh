@@ -35,61 +35,110 @@ fi
 # List all existing databases.
 # Arguments: None
 list_dbs() {
-    if [[ -z "$(ls -A "$DB_ROOT")" ]]
+    local dir
+    local -a databases=()
+
+    for dir in "$DB_ROOT"/*/
+    do
+        [[ -d "$dir" ]] || continue
+        databases+=("$(basename "$dir")")
+    done
+
+    if [[ ${#databases[@]} -eq 0 ]]
     then
-    echo "no databases are found"
-    else
-    echo "the available databases are"
-    ls -1 $DB_ROOT
+        echo "No databases found"
+        return 0
     fi
+
+    echo "Available databases:"
+    printf '%s\n' "${databases[@]}"
+
+    return 0
 }
 
 # Connect to an existing database.
-# Arguments: $1 = database name
+# Arguments: none
 # Updates CURRENT_DB_NAME on success.
 connect_db() {
 local db_name
 
-read -p "Enter db name you want to connect" db_name
-#check format
-if [[ ! "$db_name" =~ $IDENTIFIER_REGEX  ]]
-then  
-	echo "Invalid Format "
-	return 1	
-fi
+	if ! read -r -p "Enter database name to connect: " db_name
+	then
+    		echo "Input cancelled"
+    		return 1
+	fi
+	#check format
+	if [[ ! "$db_name" =~ $IDENTIFIER_REGEX  ]]
+	then  
+		echo "Invalid Format "
+		return 1	
+	fi
 
-#check existance
-if [[ ! -e "$DB_ROOT/$db_name"  ]]
-then
-	echo "Database not found"
-	return 1
-fi
+	#check existance
+	if [[ ! -d "$DB_ROOT/$db_name"  ]]
+	then
+		echo "Database not found"
+		return 1
+	fi
 
-CURRENT_DB_NAME="$db_name"
-echo "Connected successfully to '$CURRENT_DB_NAME'"
-return 0
+	CURRENT_DB_NAME="$db_name"
+	echo "Connected successfully to '$CURRENT_DB_NAME'"
+	return 0
 }
 
 # Delete an existing database directory.
-# Arguments: $1 = database name
+# Arguments: none
 drop_db() {
-local db_name
-read -p "Enter db name you want to drop" db_name
-#check format
-if [[ ! "$db_name" =~ $IDENTIFIER_REGEX  ]]
-then  
-	echo "Invalid Format "
-	return 1	
-fi
 
-#check existance
-if [[ ! -e "$DB_ROOT/$db_name"  ]]
-then
-	echo "Database not found"
-	return 1
-fi
+    local db_name
+    local confirm
 
-rm -r "$DB_ROOT/$db_name"
-echo "Database Dropped Successfully"
+    if ! read -r -p "Enter database name to drop: " db_name
+    then
+        echo "Input cancelled"
+        return 1
+    fi
+
+    # Check database name format
+    if [[ ! "$db_name" =~ $IDENTIFIER_REGEX ]]
+    then
+        echo "Invalid database name"
+        return 1
+    fi
+
+    # Check whether the database exists
+    if [[ ! -d "$DB_ROOT/$db_name" ]]
+    then
+        echo "Database not found"
+        return 1
+    fi
+
+    # Confirm deletion
+    if ! read -r -p "Drop database '$db_name' and all its tables? (y/n): " confirm
+    then
+        echo "Input cancelled"
+        return 1
+    fi
+
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]
+    then
+        echo "Operation cancelled"
+        return 0
+    fi
+
+    # Delete the database
+    if rm -r -- "$DB_ROOT/$db_name"
+    then
+        if [[ "$CURRENT_DB_NAME" == "$db_name" ]]
+        then
+            CURRENT_DB_NAME=""
+        fi
+
+        echo "Database '$db_name' dropped successfully"
+        return 0
+    else
+        echo "Failed to drop database"
+        return 1
+    fi
 }
 

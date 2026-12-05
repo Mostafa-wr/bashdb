@@ -9,6 +9,7 @@ source "$SCRIPT_DIR/scripts/db_ops.sh" || exit 1
 source "$SCRIPT_DIR/scripts/menu.sh" || exit 1
 source "$SCRIPT_DIR/scripts/ddl_ops.sh" || exit 1
 source "$SCRIPT_DIR/scripts/dml_ops.sh" || exit 1
+source "$SCRIPT_DIR/scripts/validation.sh" || exit 1
 
 
 CURRENT_DB_NAME=""
@@ -16,6 +17,9 @@ CURRENT_DB_NAME=""
 mkdir -p -- "$DB_ROOT" || exit 1
 
 main_menu() {
+
+     local option db_name
+
 
      PS3="Enter your choice: "
     echo "================================"
@@ -32,10 +36,14 @@ main_menu() {
         case "$option" in
 
             "Create Database")
-                ##echo "Create Database - Coming Soon"
-                read  -p "enter database name" db_name
-                create_db "$db_name"
-                ;;
+    		if ! read -r -p "Enter database name: " db_name
+    		then
+       			echo "Input cancelled"
+       			continue
+    		fi
+
+    		create_db "$db_name"
+    		;;
 
             "List Databases")
                 ##echo "List Databases - Coming Soon"
@@ -47,6 +55,7 @@ main_menu() {
                 if connect_db
                 then
                 	database_menu
+                	CURRENT_DB_NAME=""
                 fi
                 
                 ;;

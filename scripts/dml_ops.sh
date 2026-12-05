@@ -60,7 +60,12 @@ select_from_table() {
     fi
 
     # ---------- STEP 1: Table selection ----------
-    read -r -p "Enter Table Name (press Enter to go back): " table1
+   if ! read -r -p "Enter Table Name: " table1
+	then
+    		echo "Input cancelled"
+    		return 1
+    fi
+    
     if [[ -z "$table1" ]]; then
         return 0
     fi
@@ -189,13 +194,13 @@ result=$(
         if [[ "$joined" =~ ^[Yy]$ ]]; then
             while IFS= read -r row1 || [[ -n "$row1" ]]; do
                 [[ -z "$row1" ]] && continue
-                key1=$(echo "$row1" | cut -d"$DATA_DELIM" -f"$pos1")
+                key1=$(printf '%s\n' "$row1" | cut -d"$DATA_DELIM" -f"$pos1")
                 [[ -z "$key1" ]] && continue
                 while IFS= read -r row2 || [[ -n "$row2" ]]; do
                     [[ -z "$row2" ]] && continue
-                    key2=$(echo "$row2" | cut -d"$DATA_DELIM" -f"$pos2")
+                    key2=$(printf '%s\n' "$row2" | cut -d"$DATA_DELIM" -f"$pos2")
                     if [[ "$key1" == "$key2" ]]; then
-                        echo "$row1$DATA_DELIM$row2"
+                        printf '%s\n' "$row1$DATA_DELIM$row2"
                     fi
                 done < "$(data_path "$table2")"
             done < "$(data_path "$table1")"
@@ -208,7 +213,7 @@ result=$(
             awk -F"$DATA_DELIM" -v n="$where_num" -v op="$op" -v v="$value" -v is_num="$is_num" '
                 NF == 0 { next }
                 {
-                    if (is_num && $n == "") next
+                    if ($n == "") next
 		    lhs = is_num ? ($n + 0) : ("" $n)
 		    rhs = is_num ? (v + 0)  : ("" v)
                     if ((op == "="  && lhs == rhs) ||
@@ -230,11 +235,15 @@ result=$(
             BEGIN { count = split(cols, pick, " ") }
             NF == 0 { next }
             {
-                line = $(pick[1])
-                for (i = 2; i <= count; i++) line = line OFS $(pick[i])
-                print line
+                line = ($(pick[1]) == "" ? "NULL" : $(pick[1]))
+                for (i = 2; i <= count; i++) {
+    			line = line OFS ($(pick[i]) == "" ? "NULL" : $(pick[i]))
+		}
+             print line
             }
-        '
+            
+           
+        ' 
     }
 )
 
@@ -837,7 +846,7 @@ insert_into_table() {
     		column_types+=("$column_type")
     		column_constraints+=("$constraints")
 
-	done < "$schema_file"
+	done < "$schema_file" || return 1
 
 	if [[ ${#column_names[@]} -eq 0 ]]
 	then
