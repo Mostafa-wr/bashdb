@@ -246,3 +246,152 @@ result=$(
         echo "($(printf '%s\n' "$result" | wc -l) rows)"
     fi
 }
+
+
+
+
+
+
+
+
+
+insert_into_table() {
+
+	local table_name="$1"
+	local schema_file
+	local data_file
+	local column_name
+	local column_type
+	local constraints
+	
+	local -a column_names=()
+	local -a column_types=()
+	local -a column_constraints=()
+	local i
+	local value
+ 	local -a values=()
+ 	local record
+
+    # Check if a database is connected
+	if [[ -z "$CURRENT_DB_NAME" ]]
+		then
+		echo "Error: No database connected"
+		return 1
+	fi
+
+    # Check if the connected database exists
+	if [[ ! -d "$DB_ROOT/$CURRENT_DB_NAME" ]]
+	then
+		echo "Error: Connected database not found"
+		return 1
+	fi
+    
+    # Check if the table exists
+	if ! table_exists "$table_name"
+	then
+		echo "Error: Invalid table or table not found"
+		return 1
+	fi
+
+
+	schema_file=$(meta_path "$table_name")
+	data_file=$(data_path "$table_name")
+
+	# Check if the data file is writable
+	if [[ ! -w "$data_file" ]]
+	then
+    		echo "Error: Cannot write to table"
+    		return 1
+	fi
+	# Read table metadata
+	while IFS="$META_DELIM" read -r column_name column_type constraints
+	do
+    		column_names+=("$column_name")
+    		column_types+=("$column_type")
+    		column_constraints+=("$constraints")
+
+	done < "$schema_file"
+
+	if [[ ${#column_names[@]} -eq 0 ]]
+	then
+    		echo "Error: Table schema is empty"
+    		return 1
+	fi
+	
+	# Collect column values
+	for ((i=0; i<${#column_names[@]}; i++))
+	do
+    		column_name="${column_names[$i]}"
+    		column_type="${column_types[$i]}"
+    		constraints="${column_constraints[$i]}"
+
+    		while true
+   	 	do
+        		if ! IFS= read -r -p "Enter $column_name ($column_type) [$constraints]: " value
+        		then
+            			echo "Input cancelled"
+            			return 1
+       			fi
+
+        		# Validate storage format
+        		if [[ "$value" == *"$DATA_DELIM"* ]]
+        		then
+            			echo "Error: Value cannot contain '$DATA_DELIM'"
+            		continue
+        		fi
+        		
+        		# Validate NOT NULL constraint
+    			if ! check_not_null "$value" "$constraints"
+    			then
+        		echo "Error: Column '$column_name' cannot be NULL"
+        		continue
+    			fi
+
+    			# Validate data type
+    			if ! validate_type "$value" "$column_type"
+    			then
+        			echo "Error: Invalid value for type '$column_type'"
+        			continue
+    			fi
+    			
+    			# Validate PK and UNIQUE constraints
+			if [[ ",$constraints," == *,PK,* ||",$constraints," == *,UNIQUE,* ]]
+			then
+    				if ! check_unique "$value" "$data_file" "$((i+1))"
+    				then
+        				echo "Error: Column '$column_name' must contain unique values"
+        				continue
+    				fi
+			fi
+			
+			
+			# Validate Foreign Key constraint
+			if [[ ",$constraints," == *",FK("* ]]
+			then
+    				if ! check_fk_exists "$value" "$constraints"
+    					then
+        				echo "Error: Foreign Key value does not exist in the referenced table"
+        				continue
+    				fi
+			fi
+
+        		values+=("$value")
+        		break
+    		done
+	done
+	
+	# Construct the record
+	record=$(IFS="$DATA_DELIM"; printf '%s' "${values[*]}")
+	
+	# Insert the record into the table
+	if ! printf '%s\n' "$record" >> "$data_file"
+	then
+    		echo "Error: Failed to insert record"
+    		return 1
+	fi
+
+	echo "Record inserted successfully"
+	return 0
+	
+
+}
