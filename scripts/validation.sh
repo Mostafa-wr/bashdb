@@ -14,13 +14,32 @@ validate_type() {
 
     case "$data_type" in
         "int")
-            if [[ -z "$value" || "$value" =~ ^(0|-?[1-9][0-9]*)$ ]]
-            then
-                return 0
-            else
-                return 1
-            fi
-            ;;
+    # Allow NULL
+    if [[ -z "$value" ]]
+    then
+        return 0
+    fi
+
+    # Validate integer format
+    if [[ ! "$value" =~ ^(0|-?[1-9][0-9]*)$ ]]
+    then
+        return 1
+    fi
+
+    # Prevent arithmetic overflow
+    if [[ ${#value} -gt 11 ]]
+    then
+        return 1
+    fi
+
+    # Enforce signed 32-bit integer range
+    if (( value < -2147483648 || value > 2147483647 ))
+    then
+        return 1
+    fi
+
+    return 0
+    ;;
 
         "string")
             return 0
